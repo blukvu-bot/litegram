@@ -238,9 +238,10 @@ final class ChatViewController: UIViewController {
                 table.reloadRows(at: [IndexPath(row: i, section: 0)], with: .none)
             }
 
-        case .edited(let mid, let text):
+        case .edited(let mid, let text, let photo):
             if let i = msgs.firstIndex(where: { $0.id == mid }) {
                 msgs[i].text = text
+                msgs[i].photo = photo
                 table.reloadRows(at: [IndexPath(row: i, section: 0)], with: .none)
             }
 
@@ -306,6 +307,10 @@ final class MessageCell: UITableViewCell {
     private let nameLabel = UILabel()
     private let textLab = UILabel()
     private let timeLabel = UILabel()
+    private let photoView = UIImageView()
+    private var photoW: NSLayoutConstraint!
+    private var photoH: NSLayoutConstraint!
+    private var currentId: Int64 = 0
     private var incomingConstraint: NSLayoutConstraint!
     private var outgoingConstraint: NSLayoutConstraint!
 
@@ -333,7 +338,17 @@ final class MessageCell: UITableViewCell {
         timeLabel.font = .systemFont(ofSize: 11)
         timeLabel.textAlignment = .right
 
-        let stack = UIStackView(arrangedSubviews: [nameLabel, textLab, timeLabel])
+        photoView.contentMode = .scaleAspectFill
+        photoView.clipsToBounds = true
+        photoView.layer.cornerRadius = 8
+        photoView.backgroundColor = .tertiarySystemFill
+        photoView.isHidden = true
+        photoW = photoView.widthAnchor.constraint(equalToConstant: 240)
+        photoW.priority = UILayoutPriority(999)
+        photoH = photoView.heightAnchor.constraint(equalToConstant: 180)
+        NSLayoutConstraint.activate([photoW, photoH])
+
+        let stack = UIStackView(arrangedSubviews: [nameLabel, photoView, textLab, timeLabel])
         stack.axis = .vertical
         stack.spacing = 2
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -356,8 +371,40 @@ final class MessageCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        currentId = 0
+        photoView.image = nil
+    }
+
+    /// Размер превью считаем по размерам из TDLib, поэтому высота строки не прыгает, когда картинка догрузится.
+    private static func photoSize(_ p: PhotoRef) -> (CGFloat, CGFloat) {
+        let w = CGFloat(max(p.width, 1))
+        let h = CGFloat(max(p.height, 1))
+        let k = min(240 / w, 320 / h)
+        return (max(w * k, 100), max(h * k, 60))
+    }
+
     func configure(_ m: Msg, sender: String?) {
+        currentId = m.id
         textLab.text = m.text
+        textLab.isHidden = m.text.isEmpty
+
+        if let p = m.photo {
+            let size = MessageCell.photoSize(p)
+            photoW.constant = size.0
+            photoH.constant = size.1
+            photoView.isHidden = false
+            photoView.image = nil
+            let id = m.id
+            TG.shared.image(for: p) { [weak self] img in
+                guard let self = self, self.currentId == id else { return }
+                self.photoView.image = img
+            }
+        } else {
+            photoView.isHidden = true
+            photoView.image = nil
+        }
         timeLabel.text = MessageCell.timeFormat.string(from: Date(timeIntervalSince1970: TimeInterval(m.date)))
 
         if let sender = sender, !sender.isEmpty {

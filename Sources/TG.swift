@@ -1,4 +1,5 @@
 import UIKit
+import ImageIO
 import TDLibFramework
 
 typealias JSON = [String: Any]
@@ -36,12 +37,20 @@ struct Msg {
     var outgoing: Bool
     var senderUser: Int64
     var senderChat: Int64
+    var photo: PhotoRef? = nil
+}
+
+/// Ссылка на файл фото нужного размера. Сам файл скачивается только когда сообщение попало на экран.
+struct PhotoRef {
+    var fileId: Int
+    var width: Int
+    var height: Int
 }
 
 enum MsgEvent {
     case new(Msg)
     case replaced(old: Int64, Msg)
-    case edited(id: Int64, text: String)
+    case edited(id: Int64, text: String, photo: PhotoRef?)
     case deleted([Int64])
 }
 
@@ -53,6 +62,7 @@ final class TG {
 
     enum Step: Equatable {
         case starting, needKeys, phone, code, password, ready
+        case qr(String)
         case unsupported(String)
     }
 
@@ -75,11 +85,24 @@ final class TG {
     private var chatsWork: DispatchWorkItem?
     private var usersWork: DispatchWorkItem?
 
+    // Кэш уменьшенных фото: жёсткий лимит по числу и по размеру в памяти.
+    private let imageCache: NSCache<NSNumber, UIImage> = {
+        let c = NSCache<NSNumber, UIImage>()
+        c.countLimit = 40
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+    private var imageWaiters: [Int: [(UIImage?) -> Void]] = [:]
+    private let decodeQueue = DispatchQueue(label: "lg.decode", qos: .utility)
+
     // MARK: - Запуск
 
     func start() {
         guard !started else { return }
         started = true
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.imageCache.removeAllObjects() }
         // Без логов TDLib: меньше записи на диск и работы процессора.
         _ = td_execute("{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":0}")
         createClient()
@@ -200,8 +223,9 @@ final class TG {
             }
 
         case "updateMessageContent":
+            let b = TG.body(o["new_content"] as? JSON ?? [:])
             post(chatId: i64(o["chat_id"]),
-                 .edited(id: i64(o["message_id"]), text: TG.describe(o["new_content"] as? JSON ?? [:])))
+                 .edited(id: i64(o["message_id"]), text: b.text, photo: b.photo))
 
         case "updateDeleteMessages":
             if (o["is_permanent"] as? Bool) == true {
@@ -232,6 +256,8 @@ final class TG {
             step = .code
         case "authorizationStateWaitPassword":
             step = .password
+        case "authorizationStateWaitOtherDeviceConfirmation":
+            step = .qr((st["link"] as? String) ?? "")
         case "authorizationStateReady":
             step = .ready
             send(["@type": "setOption", "name": "online",
@@ -317,6 +343,11 @@ final class TG {
         request(["@type": "checkAuthenticationPassword", "password": password], done)
     }
 
+    /// Вход по QR-коду: TDLib пришлёт ссылку, которую нужно показать как QR и подтвердить в другом Telegram.
+    func requestQR(_ done: @escaping (String?) -> Void) {
+        request(["@type": "requestQrCodeAuthentication", "other_user_ids": []], done)
+    }
+
     func logOut() {
         send(["@type": "logOut"])
     }
@@ -326,6 +357,8 @@ final class TG {
         users.removeAll()
         pendingUsers.removeAll()
         callbacks.removeAll()
+        imageCache.removeAllObjects()
+        imageWaiters.removeAll()
         loadingChats = false
         allChatsLoaded = false
         step = .starting
@@ -473,14 +506,101 @@ final class TG {
     static func parseMessage(_ m: JSON) -> Msg {
         let sender = m["sender_id"] as? JSON
         let senderType = sender?["@type"] as? String
+        let b = body(m["content"] as? JSON ?? [:])
         return Msg(
             id: i64(m["id"]),
-            text: describe(m["content"] as? JSON ?? [:]),
+            text: b.text,
             date: Int(i64(m["date"])),
             outgoing: (m["is_outgoing"] as? Bool) ?? false,
             senderUser: senderType == "messageSenderUser" ? i64(sender?["user_id"]) : 0,
-            senderChat: senderType == "messageSenderChat" ? i64(sender?["chat_id"]) : 0
+            senderChat: senderType == "messageSenderChat" ? i64(sender?["chat_id"]) : 0,
+            photo: b.photo
         )
+    }
+
+    /// Для фото текстом остаётся только подпись, сама картинка идёт отдельно.
+    static func body(_ c: JSON) -> (text: String, photo: PhotoRef?) {
+        if c["@type"] as? String == "messagePhoto", let ref = photoRef(c["photo"] as? JSON) {
+            return (((c["caption"] as? JSON)?["text"] as? String) ?? "", ref)
+        }
+        return (describe(c), nil)
+    }
+
+    /// Выбираем наименьший размер от 480 px по длинной стороне, а если таких нет, то самый крупный.
+    private static func photoRef(_ photo: JSON?) -> PhotoRef? {
+        guard let sizes = photo?["sizes"] as? [Any] else { return nil }
+        var best: PhotoRef?
+        for s in sizes {
+            guard let s = s as? JSON, let f = s["photo"] as? JSON else { continue }
+            let id = Int(i64(f["id"]))
+            guard id != 0 else { continue }
+            let cand = PhotoRef(fileId: id,
+                                width: max(Int(i64(s["width"])), 1),
+                                height: max(Int(i64(s["height"])), 1))
+            guard let cur = best else { best = cand; continue }
+            let side = max(cand.width, cand.height)
+            let curSide = max(cur.width, cur.height)
+            if (curSide < 480 && side > curSide) || (curSide >= 480 && side >= 480 && side < curSide) {
+                best = cand
+            }
+        }
+        return best
+    }
+
+    // MARK: - Загрузка фото
+
+    /// Скачивает фото (если ещё не скачано), уменьшает до 480 px и отдаёт на главном потоке.
+    func image(for ref: PhotoRef, _ done: @escaping (UIImage?) -> Void) {
+        let key = NSNumber(value: ref.fileId)
+        if let img = imageCache.object(forKey: key) {
+            done(img)
+            return
+        }
+        if imageWaiters[ref.fileId] != nil {
+            imageWaiters[ref.fileId]?.append(done)
+            return
+        }
+        imageWaiters[ref.fileId] = [done]
+        send(["@type": "downloadFile", "file_id": ref.fileId, "priority": 1,
+              "offset": 0, "limit": 0, "synchronous": true]) { [weak self] r in
+            guard let self = self else { return }
+            let local = r["local"] as? JSON
+            let path = (local?["path"] as? String) ?? ""
+            let completed = (local?["is_downloading_completed"] as? Bool) ?? false
+            guard r["@type"] as? String == "file", completed, !path.isEmpty else {
+                self.finishImage(ref.fileId, nil)
+                return
+            }
+            self.decodeQueue.async {
+                let img = TG.thumbnail(path: path, maxPixel: 480)
+                DispatchQueue.main.async {
+                    if let img = img {
+                        let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
+                        self.imageCache.setObject(img, forKey: key, cost: cost)
+                    }
+                    self.finishImage(ref.fileId, img)
+                }
+            }
+        }
+    }
+
+    private func finishImage(_ id: Int, _ img: UIImage?) {
+        let list = imageWaiters.removeValue(forKey: id) ?? []
+        for cb in list { cb(img) }
+    }
+
+    /// Декодирование сразу в маленький размер: большой оригинал в память не попадает.
+    private static func thumbnail(path: String, maxPixel: Int) -> UIImage? {
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     /// Текстовое представление содержимого. Медиа не грузим, показываем только метку.

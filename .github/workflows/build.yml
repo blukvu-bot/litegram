@@ -1,0 +1,72 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Сборка старым SDK (Xcode 16) отключает Liquid Glass на уровне системы.
+      # Если Xcode 16 на раннере нет, остаётся запасной вариант: ключ UIDesignRequiresCompatibility в Info.plist.
+      - name: Выбрать Xcode 16
+        run: |
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          xcodebuild -version
+
+      - name: Установить XcodeGen
+        run: brew install xcodegen
+
+      - name: Подставить ключи API
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ]; then
+            printf 'enum Secrets {\n    static let apiId = %s\n    static let apiHash = "%s"\n}\n' "$TG_API_ID" "$TG_API_HASH" > Sources/Secrets.swift
+            echo "Ключи API подставлены из Secrets"
+          else
+            echo "Секреты не заданы: приложение спросит ключи при первом запуске"
+          fi
+
+      - name: Сгенерировать проект Xcode
+        run: xcodegen generate
+
+      - name: Собрать
+        run: |
+          set -o pipefail
+          xcodebuild -project LiteGram.xcodeproj -scheme LiteGram \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Показать ошибки
+        if: failure()
+        run: grep -E "error:" build.log | head -40 || true
+
+      - name: Упаковать IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry LiteGram.ipa Payload
+
+      - name: Загрузить IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteGram-ipa
+          path: LiteGram.ipa
+
+      - name: Загрузить лог сборки
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log

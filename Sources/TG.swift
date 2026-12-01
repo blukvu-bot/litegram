@@ -9,6 +9,8 @@ extension Notification.Name {
     static let tgChats = Notification.Name("lg.chats")
     static let tgUsers = Notification.Name("lg.users")
     static let tgMessage = Notification.Name("lg.message")
+    static let tgStatus = Notification.Name("lg.status")
+    static let tgRead = Notification.Name("lg.read")
 }
 
 /// TDLib отдаёт int53 числами, а int64 строками, поэтому разбираем оба варианта.
@@ -28,9 +30,17 @@ struct ChatItem {
     var isPrivate = false
     var isChannel = false
     var supergroupId: Int64 = 0
+    var userId: Int64 = 0           // собеседник в личном чате
+    var lastReadOutbox: Int64 = 0   // последнее мое сообщение, которое собеседник уже прочитал
 }
 
-struct Msg {
+enum UserStatus {
+    case online(expires: Int)
+    case offline(was: Int)
+    case recently, lastWeek, lastMonth, longAgo
+}
+
+struct Msg: Codable {
     var id: Int64
     var text: String
     var date: Int
@@ -38,10 +48,18 @@ struct Msg {
     var senderUser: Int64
     var senderChat: Int64
     var photo: PhotoRef? = nil
+    var deleted = false
+    var sendState = 0               // 0 отправлено, 1 отправляется, 2 ошибка
+}
+
+/// Удалённое сообщение, сохранённое локально, чтобы оно осталось видно в чате.
+struct GhostEntry: Codable {
+    var chat: Int64
+    var msg: Msg
 }
 
 /// Ссылка на файл фото нужного размера. Сам файл скачивается только когда сообщение попало на экран.
-struct PhotoRef {
+struct PhotoRef: Codable {
     var fileId: Int
     var width: Int
     var height: Int
@@ -95,6 +113,24 @@ final class TG {
     private var imageWaiters: [Int: [(UIImage?) -> Void]] = [:]
     private let decodeQueue = DispatchQueue(label: "lg.decode", qos: .utility)
 
+    // Статусы собеседников.
+    private var statuses: [Int64: UserStatus] = [:]
+    private var bots = Set<Int64>()
+    private var statusWork: DispatchWorkItem?
+
+    // Недавние сообщения (до 600 штук) и сохранённые удалённые (до 300 штук, лежат в файле).
+    private struct MsgKey: Hashable {
+        let chat: Int64
+        let id: Int64
+    }
+    private var recent: [MsgKey: Msg] = [:]
+    private var recentOrder: [MsgKey] = []
+    private var ghostList: [GhostEntry] = []
+    private var ghostsWork: DispatchWorkItem?
+    private static let ghostsURL: URL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("lg_deleted.json")
+
     // MARK: - Запуск
 
     func start() {
@@ -103,6 +139,7 @@ final class TG {
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.imageCache.removeAllObjects() }
+        loadGhosts()
         // Без логов TDLib: меньше записи на диск и работы процессора.
         _ = td_execute("{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":0}")
         createClient()
@@ -212,26 +249,69 @@ final class TG {
         case "updateUser":
             if let u = o["user"] as? JSON { cacheUser(u) }
 
+        case "updateUserStatus":
+            if let st = o["status"] as? JSON {
+                statuses[i64(o["user_id"])] = TG.parseStatus(st)
+                statusChanged()
+            }
+
+        case "updateChatReadOutbox":
+            let id = i64(o["chat_id"])
+            if var c = chats[id] {
+                c.lastReadOutbox = i64(o["last_read_outbox_message_id"])
+                chats[id] = c
+                NotificationCenter.default.post(name: .tgRead, object: nil, userInfo: ["chatId": id])
+            }
+
         case "updateNewMessage":
             if let m = o["message"] as? JSON {
-                post(chatId: i64(m["chat_id"]), .new(TG.parseMessage(m)))
+                let chat = i64(m["chat_id"])
+                let msg = TG.parseMessage(m)
+                remember(chat, msg)
+                post(chatId: chat, .new(msg))
             }
 
         case "updateMessageSendSucceeded":
             if let m = o["message"] as? JSON {
-                post(chatId: i64(m["chat_id"]), .replaced(old: i64(o["old_message_id"]), TG.parseMessage(m)))
+                let chat = i64(m["chat_id"])
+                let msg = TG.parseMessage(m)
+                remember(chat, msg)
+                post(chatId: chat, .replaced(old: i64(o["old_message_id"]), msg))
+            }
+
+        case "updateMessageSendFailed":
+            if let m = o["message"] as? JSON {
+                var msg = TG.parseMessage(m)
+                msg.sendState = 2
+                post(chatId: i64(m["chat_id"]), .replaced(old: i64(o["old_message_id"]), msg))
             }
 
         case "updateMessageContent":
+            let chat = i64(o["chat_id"])
+            let mid = i64(o["message_id"])
             let b = TG.body(o["new_content"] as? JSON ?? [:])
-            post(chatId: i64(o["chat_id"]),
-                 .edited(id: i64(o["message_id"]), text: b.text, photo: b.photo))
+            let key = MsgKey(chat: chat, id: mid)
+            if var old = recent[key] {
+                old.text = b.text
+                old.photo = b.photo
+                recent[key] = old
+            }
+            post(chatId: chat, .edited(id: mid, text: b.text, photo: b.photo))
 
         case "updateDeleteMessages":
-            if (o["is_permanent"] as? Bool) == true {
-                let ids = (o["message_ids"] as? [Any] ?? []).map { i64($0) }
-                post(chatId: i64(o["chat_id"]), .deleted(ids))
+            // from_cache = true значит, что сообщения просто пропали из кэша, а не удалены.
+            guard (o["is_permanent"] as? Bool) == true, (o["from_cache"] as? Bool) != true else { break }
+            let chat = i64(o["chat_id"])
+            let ids = (o["message_ids"] as? [Any] ?? []).map { i64($0) }
+            if Config.keepDeleted {
+                for id in ids {
+                    if var m = recent.removeValue(forKey: MsgKey(chat: chat, id: id)) {
+                        m.deleted = true
+                        addGhost(chat, m)
+                    }
+                }
             }
+            post(chatId: chat, .deleted(ids))
 
         default:
             break
@@ -359,6 +439,9 @@ final class TG {
         callbacks.removeAll()
         imageCache.removeAllObjects()
         imageWaiters.removeAll()
+        statuses.removeAll()
+        bots.removeAll()
+        clearDeleted()
         loadingChats = false
         allChatsLoaded = false
         step = .starting
@@ -396,9 +479,11 @@ final class TG {
         var item = chats[id] ?? ChatItem(id: id)
         item.title = (c["title"] as? String) ?? item.title
         item.unread = Int(i64(c["unread_count"]))
+        item.lastReadOutbox = i64(c["last_read_outbox_message_id"])
         if let t = c["type"] as? JSON {
             let tt = t["@type"] as? String ?? ""
             item.isPrivate = (tt == "chatTypePrivate" || tt == "chatTypeSecret")
+            if item.isPrivate { item.userId = i64(t["user_id"]) }
             if tt == "chatTypeSupergroup" {
                 item.isChannel = (t["is_channel"] as? Bool) ?? false
                 item.supergroupId = i64(t["supergroup_id"])
@@ -436,6 +521,11 @@ final class TG {
         let id = i64(u["id"])
         let name = ((u["first_name"] as? String) ?? "") + " " + ((u["last_name"] as? String) ?? "")
         users[id] = name.trimmingCharacters(in: .whitespaces)
+        if let st = u["status"] as? JSON {
+            statuses[id] = TG.parseStatus(st)
+            statusChanged()
+        }
+        if (u["type"] as? JSON)?["@type"] as? String == "userTypeBot" { bots.insert(id) }
         usersWork?.cancel()
         let work = DispatchWorkItem { NotificationCenter.default.post(name: .tgUsers, object: nil) }
         usersWork = work
@@ -472,9 +562,11 @@ final class TG {
     /// Страница истории, от новых к старым. from = 0 означает самое новое.
     func history(chatId: Int64, from: Int64, limit: Int = 40, _ done: @escaping ([Msg]) -> Void) {
         send(["@type": "getChatHistory", "chat_id": chatId, "from_message_id": from,
-              "offset": 0, "limit": limit, "only_local": false]) { r in
+              "offset": 0, "limit": limit, "only_local": false]) { [weak self] r in
             let arr = (r["messages"] as? [Any]) ?? []
-            done(arr.compactMap { ($0 as? JSON).map(TG.parseMessage) })
+            let list = arr.compactMap { ($0 as? JSON).map(TG.parseMessage) }
+            for m in list { self?.remember(chatId, m) }
+            done(list)
         }
     }
 
@@ -501,12 +593,162 @@ final class TG {
         }
     }
 
+    // MARK: - Статусы и прочтение
+
+    func loadUser(_ id: Int64) {
+        guard id != 0 else { return }
+        send(["@type": "getUser", "user_id": id]) { [weak self] r in
+            if r["@type"] as? String == "user" { self?.cacheUser(r) }
+        }
+    }
+
+    static func parseStatus(_ s: JSON) -> UserStatus {
+        switch s["@type"] as? String ?? "" {
+        case "userStatusOnline": return .online(expires: Int(i64(s["expires"])))
+        case "userStatusOffline": return .offline(was: Int(i64(s["was_online"])))
+        case "userStatusRecently": return .recently
+        case "userStatusLastWeek": return .lastWeek
+        case "userStatusLastMonth": return .lastMonth
+        default: return .longAgo
+        }
+    }
+
+    /// Склеиваем частые обновления статусов: шапка чата перерисуется не чаще раза в полсекунды.
+    private func statusChanged() {
+        statusWork?.cancel()
+        let work = DispatchWorkItem { NotificationCenter.default.post(name: .tgStatus, object: nil) }
+        statusWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// Строка статуса для шапки личного чата. nil, если статус ещё неизвестен.
+    func statusText(_ id: Int64) -> String? {
+        if bots.contains(id) { return "бот" }
+        guard let s = statuses[id] else { return nil }
+        switch s {
+        case .online(let expires):
+            if expires == 0 || expires > Int(Date().timeIntervalSince1970) { return "в сети" }
+            return "был(а) недавно"
+        case .offline(let was):
+            return "был(а) в сети " + TG.lastSeen(was)
+        case .recently:
+            return "был(а) недавно"
+        case .lastWeek:
+            return "был(а) на этой неделе"
+        case .lastMonth:
+            return "был(а) в этом месяце"
+        case .longAgo:
+            return "был(а) давно"
+        }
+    }
+
+    private static let hmFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let dayFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "dd.MM.yyyy"
+        return f
+    }()
+    private static let fullFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "dd.MM.yyyy HH:mm:ss"
+        return f
+    }()
+
+    static func lastSeen(_ ts: Int) -> String {
+        let d = Date(timeIntervalSince1970: TimeInterval(ts))
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return "сегодня в " + hmFormat.string(from: d) }
+        if cal.isDateInYesterday(d) { return "вчера в " + hmFormat.string(from: d) }
+        return dayFormat.string(from: d) + " в " + hmFormat.string(from: d)
+    }
+
+    static func fullDate(_ ts: Int) -> String {
+        fullFormat.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+
+    /// Когда собеседник прочитал моё сообщение (только личные чаты, Telegram хранит это не вечно).
+    func readDate(chatId: Int64, messageId: Int64, _ done: @escaping (String) -> Void) {
+        send(["@type": "getMessageReadDate", "chat_id": chatId, "message_id": messageId]) { r in
+            switch r["@type"] as? String ?? "" {
+            case "messageReadDateRead":
+                done("Прочитано: " + TG.fullDate(Int(i64(r["read_date"]))))
+            case "messageReadDateUnread":
+                done("Ещё не прочитано")
+            case "messageReadDateTooOld":
+                done("Время прочтения недоступно: сообщение слишком старое")
+            case "messageReadDateUserPrivacyRestricted":
+                done("Собеседник скрыл время прочтения")
+            case "messageReadDateMyPrivacyRestricted":
+                done("Время прочтения скрыто вашими настройками приватности")
+            default:
+                done("Время прочтения недоступно")
+            }
+        }
+    }
+
+    // MARK: - Удалённые сообщения
+
+    /// Запоминаем недавние сообщения: когда придёт удаление, от сообщения в TDLib уже ничего не остаётся.
+    private func remember(_ chat: Int64, _ m: Msg) {
+        guard Config.keepDeleted else { return }
+        let key = MsgKey(chat: chat, id: m.id)
+        if recent.updateValue(m, forKey: key) == nil { recentOrder.append(key) }
+        if recentOrder.count > 600 {
+            for k in recentOrder.prefix(100) { recent.removeValue(forKey: k) }
+            recentOrder.removeFirst(100)
+        }
+    }
+
+    private func addGhost(_ chat: Int64, _ m: Msg) {
+        ghostList.append(GhostEntry(chat: chat, msg: m))
+        if ghostList.count > 300 { ghostList.removeFirst(ghostList.count - 300) }
+        saveGhostsSoon()
+    }
+
+    func ghosts(for chat: Int64) -> [Msg] {
+        ghostList.filter { $0.chat == chat }.map { $0.msg }
+    }
+
+    func clearDeleted() {
+        recent.removeAll()
+        recentOrder.removeAll()
+        ghostList.removeAll()
+        ghostsWork?.cancel()
+        try? FileManager.default.removeItem(at: TG.ghostsURL)
+    }
+
+    private func loadGhosts() {
+        guard let data = try? Data(contentsOf: TG.ghostsURL),
+              let list = try? JSONDecoder().decode([GhostEntry].self, from: data) else { return }
+        ghostList = list
+    }
+
+    private func saveGhostsSoon() {
+        ghostsWork?.cancel()
+        let list = ghostList
+        let work = DispatchWorkItem {
+            if let data = try? JSONEncoder().encode(list) {
+                try? data.write(to: TG.ghostsURL, options: .atomic)
+            }
+        }
+        ghostsWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
     // MARK: - Преобразование сообщений
 
     static func parseMessage(_ m: JSON) -> Msg {
         let sender = m["sender_id"] as? JSON
         let senderType = sender?["@type"] as? String
         let b = body(m["content"] as? JSON ?? [:])
+        var state = 0
+        if let ss = m["sending_state"] as? JSON {
+            state = (ss["@type"] as? String == "messageSendingStateFailed") ? 2 : 1
+        }
         return Msg(
             id: i64(m["id"]),
             text: b.text,
@@ -514,7 +756,8 @@ final class TG {
             outgoing: (m["is_outgoing"] as? Bool) ?? false,
             senderUser: senderType == "messageSenderUser" ? i64(sender?["user_id"]) : 0,
             senderChat: senderType == "messageSenderChat" ? i64(sender?["chat_id"]) : 0,
-            photo: b.photo
+            photo: b.photo,
+            sendState: state
         )
     }
 

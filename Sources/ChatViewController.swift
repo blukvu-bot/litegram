@@ -8,6 +8,11 @@ final class ChatViewController: UIViewController {
     private var reachedTop = false
     private var stalls = 0
     private var canPost = true
+    private var isPrivate = false
+    private var peerId: Int64 = 0
+    private var readOutbox: Int64 = 0
+    private let titleLab = UILabel()
+    private let subLab = UILabel()
 
     private let table = UITableView(frame: .zero, style: .plain)
     private let bar = UIView()
@@ -20,6 +25,7 @@ final class ChatViewController: UIViewController {
     init(chatId: Int64) {
         self.chatId = chatId
         super.init(nibName: nil, bundle: nil)
+        hidesBottomBarWhenPushed = true
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -34,11 +40,19 @@ final class ChatViewController: UIViewController {
         let chat = TG.shared.chats[chatId]
         title = chat?.title
         showSenders = chat.map { !$0.isPrivate && !$0.isChannel } ?? false
+        isPrivate = chat?.isPrivate ?? false
+        peerId = chat?.userId ?? 0
+        readOutbox = chat?.lastReadOutbox ?? 0
 
+        setupHeader(name: chat?.title)
         setupViews()
 
         NotificationCenter.default.addObserver(self, selector: #selector(onMessage(_:)), name: .tgMessage, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onUsers), name: .tgUsers, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onStatus), name: .tgStatus, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onRead(_:)), name: .tgRead, object: nil)
+
+        if isPrivate { TG.shared.loadUser(peerId) }
 
         TG.shared.openChat(chatId)
 
@@ -56,6 +70,27 @@ final class ChatViewController: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isMovingFromParent { TG.shared.closeChat(chatId) }
+    }
+
+    /// Шапка из двух строк: имя и статус («в сети», «был(а) в сети сегодня в 21:15»).
+    private func setupHeader(name: String?) {
+        titleLab.text = name
+        titleLab.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleLab.textAlignment = .center
+        subLab.font = .systemFont(ofSize: 12)
+        subLab.textAlignment = .center
+        let stack = UIStackView(arrangedSubviews: [titleLab, subLab])
+        stack.axis = .vertical
+        stack.alignment = .center
+        navigationItem.titleView = stack
+        updateSubtitle()
+    }
+
+    private func updateSubtitle() {
+        let text = (isPrivate && peerId != 0) ? TG.shared.statusText(peerId) : nil
+        subLab.text = text
+        subLab.isHidden = (text == nil)
+        subLab.textColor = (text == "в сети") ? .systemBlue : .secondaryLabel
     }
 
     private func setupViews() {
@@ -159,8 +194,8 @@ final class ChatViewController: UIViewController {
             guard let self = self else { return }
             // С offset = 0 в ответ входит и само сообщение from, поэтому отбрасываем уже известные.
             let known = Set(self.msgs.map { $0.id })
-            let older = Array(page.filter { !known.contains($0.id) }.reversed())
-            if older.isEmpty {
+            let fresh = Array(page.filter { !known.contains($0.id) }.reversed())
+            if fresh.isEmpty {
                 // Нового нет. TDLib мог просто не успеть подгрузить страницу, поэтому пробуем ещё пару раз.
                 self.stalls += 1
                 if self.stalls >= 3 {
@@ -176,11 +211,20 @@ final class ChatViewController: UIViewController {
             }
             self.stalls = 0
             self.loadingOlder = false
-            self.prepend(older)
+            self.prepend(self.withGhosts(fresh))
             self.markLatestRead()
             // В коротком чате добираем, чтобы экран не оставался полупустым.
             if self.msgs.count < 20 { self.loadOlder() }
         }
+    }
+
+    /// Подмешиваем сохранённые удалённые сообщения, которые по id попадают в загружаемый участок истории.
+    private func withGhosts(_ older: [Msg]) -> [Msg] {
+        guard Config.keepDeleted, let low = older.first?.id else { return older }
+        let high = msgs.first?.id ?? Int64.max
+        let have = Set(older.map { $0.id }).union(msgs.map { $0.id })
+        let extra = TG.shared.ghosts(for: chatId).filter { $0.id >= low && $0.id < high && !have.contains($0.id) }
+        return extra.isEmpty ? older : (older + extra).sorted { $0.id < $1.id }
     }
 
     private func prepend(_ older: [Msg]) {
@@ -247,9 +291,34 @@ final class ChatViewController: UIViewController {
 
         case .deleted(let ids):
             let gone = Set(ids)
-            msgs.removeAll { gone.contains($0.id) }
+            if Config.keepDeleted {
+                // Удалённое остаётся в чате с пометкой.
+                for i in msgs.indices where gone.contains(msgs[i].id) { msgs[i].deleted = true }
+            } else {
+                msgs.removeAll { gone.contains($0.id) }
+            }
             table.reloadData()
         }
+    }
+
+    @objc private func onStatus() {
+        updateSubtitle()
+    }
+
+    /// Собеседник прочитал новые сообщения: обновляем галочки.
+    @objc private func onRead(_ n: Notification) {
+        guard let id = n.userInfo?["chatId"] as? Int64, id == chatId else { return }
+        readOutbox = TG.shared.chats[chatId]?.lastReadOutbox ?? readOutbox
+        if let rows = table.indexPathsForVisibleRows { table.reloadRows(at: rows, with: .none) }
+    }
+
+    /// ✓ отправлено, ✓✓ прочитано (только личные чаты), 🕓 отправляется, ⚠️ не отправлено.
+    private func ticks(_ m: Msg) -> String {
+        guard m.outgoing, !m.deleted else { return "" }
+        if m.sendState == 1 { return "🕓" }
+        if m.sendState == 2 { return "⚠️" }
+        if isPrivate && m.id <= readOutbox { return "✓✓" }
+        return "✓"
     }
 
     @objc private func onUsers() {
@@ -277,19 +346,38 @@ extension ChatViewController: UITableViewDataSource, UITableViewDelegate, UIText
         let cell = tableView.dequeueReusableCell(withIdentifier: "msg", for: indexPath) as! MessageCell
         let m = msgs[indexPath.row]
         let sender = (showSenders && !m.outgoing) ? TG.shared.senderName(m) : nil
-        cell.configure(m, sender: sender)
+        cell.configure(m, sender: sender, ticks: ticks(m))
         return cell
     }
 
     func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath,
                    point: CGPoint) -> UIContextMenuConfiguration? {
-        let text = msgs[indexPath.row].text
+        let m = msgs[indexPath.row]
+        let chat = chatId
+        let readable = isPrivate && m.outgoing && m.sendState == 0 && !m.deleted
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(children: [
-                UIAction(title: "Копировать", image: UIImage(systemName: "doc.on.doc")) { _ in
-                    UIPasteboard.general.string = text
-                }
-            ])
+            var items: [UIMenuElement] = []
+            if !m.text.isEmpty {
+                items.append(UIAction(title: "Копировать", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = m.text
+                })
+            }
+            items.append(UIAction(title: "Отправлено: " + TG.fullDate(m.date),
+                                  image: UIImage(systemName: "clock"), attributes: .disabled) { _ in })
+            if readable {
+                // Время прочтения запрашивается у Telegram, пока меню открывается.
+                items.append(UIDeferredMenuElement.uncached { completion in
+                    TG.shared.readDate(chatId: chat, messageId: m.id) { text in
+                        completion([UIAction(title: text, image: UIImage(systemName: "eye"),
+                                             attributes: .disabled) { _ in }])
+                    }
+                })
+            }
+            if m.deleted {
+                items.append(UIAction(title: "Сообщение удалено", image: UIImage(systemName: "trash"),
+                                      attributes: .disabled) { _ in })
+            }
+            return UIMenu(children: items)
         }
     }
 
@@ -307,6 +395,7 @@ final class MessageCell: UITableViewCell {
     private let nameLabel = UILabel()
     private let textLab = UILabel()
     private let timeLabel = UILabel()
+    private let deletedLabel = UILabel()
     private let photoView = UIImageView()
     private var photoW: NSLayoutConstraint!
     private var photoH: NSLayoutConstraint!
@@ -348,7 +437,11 @@ final class MessageCell: UITableViewCell {
         photoH = photoView.heightAnchor.constraint(equalToConstant: 180)
         NSLayoutConstraint.activate([photoW, photoH])
 
-        let stack = UIStackView(arrangedSubviews: [nameLabel, photoView, textLab, timeLabel])
+        deletedLabel.font = .italicSystemFont(ofSize: 12)
+        deletedLabel.text = "🗑 удалено"
+        deletedLabel.isHidden = true
+
+        let stack = UIStackView(arrangedSubviews: [nameLabel, deletedLabel, photoView, textLab, timeLabel])
         stack.axis = .vertical
         stack.spacing = 2
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -385,8 +478,10 @@ final class MessageCell: UITableViewCell {
         return (max(w * k, 100), max(h * k, 60))
     }
 
-    func configure(_ m: Msg, sender: String?) {
+    func configure(_ m: Msg, sender: String?, ticks: String) {
         currentId = m.id
+        deletedLabel.isHidden = !m.deleted
+        bubble.alpha = m.deleted ? 0.6 : 1
         textLab.text = m.text
         textLab.isHidden = m.text.isEmpty
 
@@ -405,7 +500,8 @@ final class MessageCell: UITableViewCell {
             photoView.isHidden = true
             photoView.image = nil
         }
-        timeLabel.text = MessageCell.timeFormat.string(from: Date(timeIntervalSince1970: TimeInterval(m.date)))
+        let time = MessageCell.timeFormat.string(from: Date(timeIntervalSince1970: TimeInterval(m.date)))
+        timeLabel.text = ticks.isEmpty ? time : time + " " + ticks
 
         if let sender = sender, !sender.isEmpty {
             nameLabel.text = sender
@@ -417,12 +513,14 @@ final class MessageCell: UITableViewCell {
         if m.outgoing {
             bubble.backgroundColor = .systemBlue
             textLab.textColor = .white
+            deletedLabel.textColor = .white
             timeLabel.textColor = UIColor.white.withAlphaComponent(0.75)
             incomingConstraint.isActive = false
             outgoingConstraint.isActive = true
         } else {
             bubble.backgroundColor = .secondarySystemBackground
             textLab.textColor = .label
+            deletedLabel.textColor = .systemRed
             timeLabel.textColor = .secondaryLabel
             outgoingConstraint.isActive = false
             incomingConstraint.isActive = true

@@ -10,6 +10,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         UINavigationBar.appearance().standardAppearance = appearance
         UINavigationBar.appearance().scrollEdgeAppearance = appearance
         UINavigationBar.appearance().compactAppearance = appearance
+        let tabAppearance = UITabBarAppearance()
+        tabAppearance.configureWithOpaqueBackground()
+        UITabBar.appearance().standardAppearance = tabAppearance
+        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
         return true
     }
 }
@@ -17,7 +21,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var authVC: AuthViewController?
-    private var listNav: UINavigationController?
+    private var mainTabs: UITabBarController?
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
@@ -41,13 +45,21 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     @objc private func route() {
         if TG.shared.step == .ready {
-            if listNav == nil {
-                listNav = UINavigationController(rootViewController: ChatListViewController())
+            if mainTabs == nil {
+                let chats = UINavigationController(rootViewController: ChatListViewController())
+                chats.tabBarItem = UITabBarItem(title: "Чаты",
+                                                image: UIImage(systemName: "bubble.left.and.bubble.right"), tag: 0)
+                let settings = UINavigationController(rootViewController: SettingsViewController())
+                settings.tabBarItem = UITabBarItem(title: "Параметры",
+                                                   image: UIImage(systemName: "gearshape"), tag: 1)
+                let tabs = UITabBarController()
+                tabs.viewControllers = [chats, settings]
+                mainTabs = tabs
             }
             authVC = nil
-            window?.rootViewController = listNav
+            window?.rootViewController = mainTabs
         } else {
-            listNav = nil
+            mainTabs = nil
             if authVC == nil {
                 authVC = AuthViewController()
             }

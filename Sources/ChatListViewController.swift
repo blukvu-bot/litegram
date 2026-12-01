@@ -9,8 +9,6 @@ final class ChatListViewController: UITableViewController {
         tableView.register(ChatCell.self, forCellReuseIdentifier: "chat")
         tableView.rowHeight = 64
         tableView.separatorInset = UIEdgeInsets(top: 0, left: 72, bottom: 0, right: 0)
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: "Выйти", style: .plain, target: self, action: #selector(logoutTapped))
 
         NotificationCenter.default.addObserver(self, selector: #selector(reload), name: .tgChats, object: nil)
         reload()
@@ -20,13 +18,6 @@ final class ChatListViewController: UITableViewController {
     @objc private func reload() {
         items = TG.shared.sortedChats()
         tableView.reloadData()
-    }
-
-    @objc private func logoutTapped() {
-        let alert = UIAlertController(title: "Выйти из аккаунта?", message: nil, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Выйти", style: .destructive) { _ in TG.shared.logOut() })
-        present(alert, animated: true)
     }
 
     // MARK: - Таблица

@@ -11,6 +11,13 @@ extension Notification.Name {
     static let tgMessage = Notification.Name("lg.message")
     static let tgStatus = Notification.Name("lg.status")
     static let tgRead = Notification.Name("lg.read")
+    static let tgReply = Notification.Name("lg.reply")
+}
+
+/// Короткая выдержка из сообщения, на которое отвечают.
+struct ReplyPreview {
+    var name: String
+    var text: String
 }
 
 /// TDLib отдаёт int53 числами, а int64 строками, поэтому разбираем оба варианта.
@@ -50,6 +57,7 @@ struct Msg: Codable {
     var photo: PhotoRef? = nil
     var deleted = false
     var sendState = 0               // 0 отправлено, 1 отправляется, 2 ошибка
+    var replyTo: Int64? = nil       // id сообщения, на которое это сообщение отвечает
 }
 
 /// Удалённое сообщение, сохранённое локально, чтобы оно осталось видно в чате.
@@ -63,6 +71,7 @@ struct PhotoRef: Codable {
     var fileId: Int
     var width: Int
     var height: Int
+    var fullId: Int? = nil          // самый крупный размер, нужен для просмотра на весь экран
 }
 
 enum MsgEvent {
@@ -127,6 +136,9 @@ final class TG {
     private var recentOrder: [MsgKey] = []
     private var ghostList: [GhostEntry] = []
     private var ghostsWork: DispatchWorkItem?
+    // Выдержки сообщений, на которые отвечают (не больше 300 штук).
+    private var replyCache: [MsgKey: ReplyPreview] = [:]
+    private var replyPending = Set<MsgKey>()
     private static let ghostsURL: URL = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("lg_deleted.json")
@@ -441,6 +453,8 @@ final class TG {
         imageWaiters.removeAll()
         statuses.removeAll()
         bots.removeAll()
+        replyCache.removeAll()
+        replyPending.removeAll()
         clearDeleted()
         loadingChats = false
         allChatsLoaded = false
@@ -570,13 +584,56 @@ final class TG {
         }
     }
 
-    func sendText(chatId: Int64, text: String, _ done: @escaping (String?) -> Void) {
+    func sendText(chatId: Int64, text: String, replyTo: Int64 = 0, _ done: @escaping (String?) -> Void) {
         let content: JSON = [
             "@type": "inputMessageText",
             "text": ["@type": "formattedText", "text": text, "entities": []],
             "clear_draft": true
         ]
-        request(["@type": "sendMessage", "chat_id": chatId, "input_message_content": content], done)
+        var req: JSON = ["@type": "sendMessage", "chat_id": chatId, "input_message_content": content]
+        if replyTo != 0 {
+            req["reply_to"] = ["@type": "inputMessageReplyToMessage", "message_id": replyTo]
+        }
+        request(req, done)
+    }
+
+    // MARK: - Ответы
+
+    /// Имя автора сообщения для строки ответа. В личных чатах, если имени ещё нет, берём название чата.
+    func replyName(_ m: Msg, chat: Int64) -> String {
+        if m.outgoing { return "Вы" }
+        let n = senderName(m)
+        if !n.isEmpty { return n }
+        if chats[chat]?.isPrivate == true { return chats[chat]?.title ?? "" }
+        return ""
+    }
+
+    /// Первая строка текста сообщения, у фото без подписи метка.
+    static func previewText(_ m: Msg) -> String {
+        let t = m.text.isEmpty ? (m.photo != nil ? "📷 Фото" : "") : m.text
+        let line = t.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? t
+        return String(line.prefix(120))
+    }
+
+    /// Выдержка из сообщения, на которое отвечают. Если её ещё нет, запрашивает у Telegram и сообщает через .tgReply.
+    func cachedReply(chat: Int64, id: Int64) -> ReplyPreview? {
+        let key = MsgKey(chat: chat, id: id)
+        if let r = replyCache[key] { return r }
+        guard !replyPending.contains(key) else { return nil }
+        replyPending.insert(key)
+        send(["@type": "getMessage", "chat_id": chat, "message_id": id]) { [weak self] r in
+            guard let self = self else { return }
+            self.replyPending.remove(key)
+            var p = ReplyPreview(name: "", text: "Сообщение недоступно")
+            if r["@type"] as? String == "message" {
+                let m = TG.parseMessage(r)
+                p = ReplyPreview(name: self.replyName(m, chat: chat), text: TG.previewText(m))
+            }
+            if self.replyCache.count > 300 { self.replyCache.removeAll() }
+            self.replyCache[key] = p
+            NotificationCenter.default.post(name: .tgReply, object: nil, userInfo: ["chatId": chat])
+        }
+        return nil
     }
 
     /// В каналах писать могут только владелец и админы с правом публикации.
@@ -749,6 +806,11 @@ final class TG {
         if let ss = m["sending_state"] as? JSON {
             state = (ss["@type"] as? String == "messageSendingStateFailed") ? 2 : 1
         }
+        var reply: Int64? = nil
+        if let r = m["reply_to"] as? JSON, r["@type"] as? String == "messageReplyToMessage" {
+            let rid = i64(r["message_id"])
+            if rid != 0 { reply = rid }
+        }
         return Msg(
             id: i64(m["id"]),
             text: b.text,
@@ -757,7 +819,8 @@ final class TG {
             senderUser: senderType == "messageSenderUser" ? i64(sender?["user_id"]) : 0,
             senderChat: senderType == "messageSenderChat" ? i64(sender?["chat_id"]) : 0,
             photo: b.photo,
-            sendState: state
+            sendState: state,
+            replyTo: reply
         )
     }
 
@@ -773,6 +836,7 @@ final class TG {
     private static func photoRef(_ photo: JSON?) -> PhotoRef? {
         guard let sizes = photo?["sizes"] as? [Any] else { return nil }
         var best: PhotoRef?
+        var biggest: PhotoRef?
         for s in sizes {
             guard let s = s as? JSON, let f = s["photo"] as? JSON else { continue }
             let id = Int(i64(f["id"]))
@@ -780,14 +844,21 @@ final class TG {
             let cand = PhotoRef(fileId: id,
                                 width: max(Int(i64(s["width"])), 1),
                                 height: max(Int(i64(s["height"])), 1))
-            guard let cur = best else { best = cand; continue }
             let side = max(cand.width, cand.height)
+            if let big = biggest {
+                if side > max(big.width, big.height) { biggest = cand }
+            } else {
+                biggest = cand
+            }
+            guard let cur = best else { best = cand; continue }
             let curSide = max(cur.width, cur.height)
             if (curSide < 480 && side > curSide) || (curSide >= 480 && side >= 480 && side < curSide) {
                 best = cand
             }
         }
-        return best
+        guard var result = best else { return nil }
+        result.fullId = biggest?.fileId
+        return result
     }
 
     // MARK: - Загрузка фото
@@ -823,6 +894,26 @@ final class TG {
                     }
                     self.finishImage(ref.fileId, img)
                 }
+            }
+        }
+    }
+
+    /// Крупное фото для просмотра на весь экран: скачивается самый большой размер, сжимается до 2048 px, в кэш не кладётся.
+    func fullImage(for ref: PhotoRef, _ done: @escaping (UIImage?) -> Void) {
+        let fileId = ref.fullId ?? ref.fileId
+        send(["@type": "downloadFile", "file_id": fileId, "priority": 32,
+              "offset": 0, "limit": 0, "synchronous": true]) { [weak self] r in
+            guard let self = self else { done(nil); return }
+            let local = r["local"] as? JSON
+            let path = (local?["path"] as? String) ?? ""
+            let completed = (local?["is_downloading_completed"] as? Bool) ?? false
+            guard r["@type"] as? String == "file", completed, !path.isEmpty else {
+                done(nil)
+                return
+            }
+            self.decodeQueue.async {
+                let img = TG.thumbnail(path: path, maxPixel: 2048)
+                DispatchQueue.main.async { done(img) }
             }
         }
     }
